@@ -2277,6 +2277,8 @@ bool		yb_test_system_catalogs_creation = false;
 
 int			yb_test_fail_next_ddl = 0;
 
+int			yb_internal_advisory_lock_db_oid = 0;
+
 bool		yb_force_catalog_update_on_next_ddl = false;
 
 bool		yb_test_fail_all_drops = false;

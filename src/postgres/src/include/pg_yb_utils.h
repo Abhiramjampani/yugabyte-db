@@ -34,6 +34,7 @@
 #include "nodes/parsenodes.h"
 #include "nodes/plannodes.h"
 #include "nodes/primnodes.h"
+#include "storage/lock.h"
 #include "tcop/utility.h"
 #include "utils/guc.h"
 #include "utils/relcache.h"
@@ -1733,4 +1734,17 @@ extern const char *YbGetFederatedPartitionTserverUuid(const struct PlannerInfo *
 													  Index rti);
 
 extern void YbInvalidatePlannerRelcache(struct PlannerInfo *root);
+
+/*
+ * Internal advisory lock namespace for YugabyteDB CDC.
+ *
+ * db_oid defaults to 0 so that internal locks never collide with user advisory
+ * locks (which always use MyDatabaseId, a real database OID).
+ */
+extern int yb_internal_advisory_lock_db_oid;
+#define YB_CDC_REPLICATION_SLOT_LOCK_CLASSID	2
+
+extern YbcAdvisoryLockId GetYBAdvisoryLockId(LOCKTAG tag);
+extern bool HandleStatusIgnoreSkipLocking(YbcStatus status);
+
 #endif							/* PG_YB_UTILS_H */

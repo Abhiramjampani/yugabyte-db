@@ -53,9 +53,11 @@
 
 /* YB includes */
 #include "commands/yb_cmds.h"
+#include "common/hashfn.h"
 #include "pg_yb_utils.h"
 #include "replication/walsender.h"
 #include "yb/yql/pggate/ybc_gflags.h"
+#include "yb/yql/pggate/ybc_pggate.h"
 
 /*
  * Replication slot on-disk data structure.
@@ -126,6 +128,53 @@ static void ReplicationSlotDropPtr(ReplicationSlot *slot);
 static void RestoreSlotFromDisk(const char *name);
 static void CreateSlotOnDisk(ReplicationSlot *slot);
 static void SaveSlotToPath(ReplicationSlot *slot, const char *path, int elevel);
+
+/*
+ * YB: LOCKTAG for the currently held replication slot advisory lock.
+ * Stored so that YbReleaseReplicationSlotLock() can release the same lock.
+ */
+static LOCKTAG yb_slot_locktag;
+
+/*
+ * YB: Try to acquire an exclusive session-level advisory lock for the
+ * given replication slot.  Returns true if acquired, false if the slot
+ * is already in use by another session.
+ *
+ * Uses the internal advisory lock namespace (yb_internal_advisory_lock_db_oid,
+ * default 0) so that these locks can never collide with user-issued advisory
+ * locks.
+ */
+static bool
+YbTryAcquireReplicationSlotLock(const char *slot_name)
+{
+	uint32		name_hash;
+
+	name_hash = hash_bytes((const unsigned char *) slot_name,
+						   strlen(slot_name));
+
+	SET_LOCKTAG_ADVISORY(yb_slot_locktag,
+						 yb_internal_advisory_lock_db_oid,
+						 YB_CDC_REPLICATION_SLOT_LOCK_CLASSID,
+						 name_hash,
+						 2);
+
+	YbcStatus status =
+		YBCAcquireAdvisoryLock(GetYBAdvisoryLockId(yb_slot_locktag),
+							   YB_ADVISORY_LOCK_EXCLUSIVE,
+							   /* wait= */ false,
+							   /* session= */ true);
+	return HandleStatusIgnoreSkipLocking(status);
+}
+
+/*
+ * YB: Release the advisory lock for the replication slot.
+ */
+static void
+YbReleaseReplicationSlotLock(void)
+{
+	HandleYBStatus(YBCReleaseAdvisoryLock(GetYBAdvisoryLockId(yb_slot_locktag),
+										  YB_ADVISORY_LOCK_EXCLUSIVE));
+}
 
 /*
  * Report shared-memory space needed by ReplicationSlotsShmemInit.
@@ -555,8 +604,6 @@ retry:
 
 	/*
 	 * Fetch the replication slot metadata from yb-master.
-	 * TODO(#20755): Support acquiring a replication slot exclusively in
-	 * yb-master.
 	 */
 	if (IsYugaByteEnabled())
 	{
@@ -564,6 +611,20 @@ retry:
 		int			replica_identity_idx = 0;
 		HTAB	   *replica_identities;
 		HASHCTL		ctl;
+
+		/*
+		 * Acquire an exclusive advisory lock for this slot to ensure only
+		 * one consumer (push or pull) can use it at a time across the
+		 * universe.  Uses an internal namespace (db_oid=0) that cannot
+		 * collide with user advisory locks.
+		 */
+		if (!YbTryAcquireReplicationSlotLock(name))
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_IN_USE),
+					 errmsg("could not acquire replication slot \"%s\"",
+							name),
+					 errdetail("Ensure the slot is not active in another"
+							   " session and try again.")));
 
 		YBCGetReplicationSlot(name, &yb_replication_slot, /* if_exists */ false);
 
@@ -813,8 +874,12 @@ ReplicationSlotRelease(void)
 		ConditionVariableBroadcast(&slot->active_cv);
 	}
 
-	if (IsYugaByteEnabled() && MyReplicationSlot->data.yb_replica_identities)
-		hash_destroy(MyReplicationSlot->data.yb_replica_identities);
+	if (IsYugaByteEnabled())
+	{
+		if (MyReplicationSlot->data.yb_replica_identities)
+			hash_destroy(MyReplicationSlot->data.yb_replica_identities);
+		YbReleaseReplicationSlotLock();
+	}
 
 	MyReplicationSlot = NULL;
 

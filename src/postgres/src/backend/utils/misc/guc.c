@@ -4102,6 +4102,17 @@ static struct config_int ConfigureNamesInt[] =
 		NULL, NULL, NULL
 	},
 	{
+		{"yb_internal_advisory_lock_db_oid", PGC_SUSET, LOCK_MANAGEMENT,
+			gettext_noop("[Internal Only GUC] - Database OID used as the namespace "
+						 "for internal advisory locks (e.g. CDC replication slot locks)."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&yb_internal_advisory_lock_db_oid,
+		0, 0, INT_MAX,
+		NULL, NULL, NULL
+	},
+	{
 		{"yb_bnl_batch_size", PGC_USERSET, QUERY_TUNING_OTHER,
 			gettext_noop("Batch size of nested loop joins"),
 			gettext_noop("Set to 1 to always use simple nested loop joins"),
