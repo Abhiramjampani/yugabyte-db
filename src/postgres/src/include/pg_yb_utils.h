@@ -1743,6 +1743,7 @@ extern void YbInvalidatePlannerRelcache(struct PlannerInfo *root);
  */
 extern int yb_internal_advisory_lock_db_oid;
 #define YB_CDC_REPLICATION_SLOT_LOCK_CLASSID	2
+#define YB_INTERNAL_ADVISORY_LOCK_OBJSUBID	3
 
 extern YbcAdvisoryLockId GetYBAdvisoryLockId(LOCKTAG tag);
 extern bool HandleStatusIgnoreSkipLocking(YbcStatus status);
