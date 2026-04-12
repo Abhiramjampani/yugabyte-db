@@ -154,9 +154,9 @@ YbTryAcquireReplicationSlotLock(const char *slot_name)
 
 	SET_LOCKTAG_ADVISORY(yb_slot_locktag,
 						 yb_internal_advisory_lock_db_oid,
-						 YB_CDC_REPLICATION_SLOT_LOCK_CLASSID,
+						 ADVISORY_LOCK_CLASSID_REPL_SLOT,
 						 name_hash,
-						 YB_INTERNAL_ADVISORY_LOCK_OBJSUBID);
+						 2);
 
 	YbcStatus status =
 		YBCAcquireAdvisoryLock(GetYBAdvisoryLockId(yb_slot_locktag),

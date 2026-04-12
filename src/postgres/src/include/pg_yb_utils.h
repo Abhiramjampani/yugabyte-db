@@ -1742,8 +1742,7 @@ extern void YbInvalidatePlannerRelcache(struct PlannerInfo *root);
  * locks (which always use MyDatabaseId, a real database OID).
  */
 extern int yb_internal_advisory_lock_db_oid;
-#define YB_CDC_REPLICATION_SLOT_LOCK_CLASSID	2
-#define YB_INTERNAL_ADVISORY_LOCK_OBJSUBID	3
+#define ADVISORY_LOCK_CLASSID_REPL_SLOT	2
 
 extern YbcAdvisoryLockId GetYBAdvisoryLockId(LOCKTAG tag);
 extern bool HandleStatusIgnoreSkipLocking(YbcStatus status);
