@@ -5730,16 +5730,24 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
         .start();
 
     int numTservers = miniCluster.getNumTServers();
-    HostAndPort tserver0 =
-        miniCluster.getTabletServers().keySet().iterator().next();
-    LOG.info("Killing tserver at {}", tserver0);
+
+    // Resolve tserver index 0's RPC HostAndPort deterministically.
+    // getTabletServers() returns a ConcurrentHashMap whose iteration order
+    // is unspecified, so we match by host against the ordered PG contact
+    // points list. Both share the same hostname per tserver (different
+    // ports: PG vs RPC).
+    String tserver0Host = miniCluster.getPostgresContactPoints().get(0).getHostName();
+    HostAndPort tserver0 = miniCluster.getTabletServers().keySet().stream()
+        .filter(hp -> hp.getHost().equals(tserver0Host))
+        .findFirst()
+        .orElseThrow(() -> new IllegalStateException(
+            "Could not find tserver for host " + tserver0Host));
+    LOG.info("Killing tserver at {} (index 0, holds the slot lock)", tserver0);
     miniCluster.killTabletServerOnHostPort(tserver0);
 
     miniCluster.startTServer(getTServerFlags());
     assertTrue(miniCluster.waitForTabletServers(numTservers));
     waitForTServerHeartbeat();
-
-    connection = getConnectionBuilder().withTServer(1).connect();
 
     // The advisory lock is tied to a session-level transaction on the killed
     // tserver. The transaction coordinator needs time to detect the dead

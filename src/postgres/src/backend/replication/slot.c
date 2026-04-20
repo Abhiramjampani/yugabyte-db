@@ -626,48 +626,64 @@ retry:
 					 errdetail("Ensure the slot is not active in another"
 							   " session and try again.")));
 
-		YBCGetReplicationSlot(name, &yb_replication_slot, /* if_exists */ false);
-
-		s = palloc(sizeof(ReplicationSlot));
-		namestrcpy(&s->data.name, yb_replication_slot->slot_name);
-		namestrcpy(&s->data.plugin, yb_replication_slot->output_plugin);
-		s->data.database = yb_replication_slot->database_oid;
-		s->data.persistency = RS_PERSISTENT;
-		strcpy(s->data.yb_stream_id, yb_replication_slot->stream_id);
-		s->active_pid = MyProcPid;
-
-		SpinLockInit(&s->mutex);
-		LWLockInitialize(&s->io_in_progress_lock,
-						 LWTRANCHE_REPLICATION_SLOT_IO);
-		ConditionVariableInit(&s->active_cv);
-
-		s->data.confirmed_flush = yb_replication_slot->confirmed_flush;
-		s->data.xmin = yb_replication_slot->xmin;
 		/*
-		 * Set catalog_xmin as xmin to make the PG Debezium connector work.
-		 * It is not used in our implementation.
+		 * Until MyReplicationSlot is set below, ReplicationSlotShmemExit()
+		 * will skip ReplicationSlotRelease() and the advisory lock would
+		 * leak for the lifetime of this backend.  Guard the initialization
+		 * with PG_TRY/PG_CATCH so any error before MyReplicationSlot = s
+		 * releases the lock explicitly.
 		 */
-		s->data.catalog_xmin = yb_replication_slot->xmin;
-		s->data.restart_lsn = yb_replication_slot->restart_lsn;
-		s->data.yb_last_pub_refresh_time = yb_replication_slot->last_pub_refresh_time;
+		PG_TRY();
+		{
+			YBCGetReplicationSlot(name, &yb_replication_slot, /* if_exists */ false);
 
-		/*
-		 * TODO(#24025): two_phase is not supported in YSQL logical replication.
-		 * This must be updated once/if we start supporting them.
-		 */
-		s->data.two_phase = false;
-		s->data.two_phase_at = InvalidXLogRecPtr;
+			s = palloc(sizeof(ReplicationSlot));
+			namestrcpy(&s->data.name, yb_replication_slot->slot_name);
+			namestrcpy(&s->data.plugin, yb_replication_slot->output_plugin);
+			s->data.database = yb_replication_slot->database_oid;
+			s->data.persistency = RS_PERSISTENT;
+			strcpy(s->data.yb_stream_id, yb_replication_slot->stream_id);
+			s->active_pid = MyProcPid;
 
-		s->data.yb_initial_record_commit_time_ht =
-			yb_replication_slot->record_id_commit_time_ht;
+			SpinLockInit(&s->mutex);
+			LWLockInitialize(&s->io_in_progress_lock,
+							 LWTRANCHE_REPLICATION_SLOT_IO);
+			ConditionVariableInit(&s->active_cv);
 
-		s->data.yb_allow_tables_without_primary_key =
-			yb_replication_slot->allow_tables_without_primary_key;
+			s->data.confirmed_flush = yb_replication_slot->confirmed_flush;
+			s->data.xmin = yb_replication_slot->xmin;
+			/*
+			 * Set catalog_xmin as xmin to make the PG Debezium connector work.
+			 * It is not used in our implementation.
+			 */
+			s->data.catalog_xmin = yb_replication_slot->xmin;
+			s->data.restart_lsn = yb_replication_slot->restart_lsn;
+			s->data.yb_last_pub_refresh_time = yb_replication_slot->last_pub_refresh_time;
 
-		s->data.yb_detect_publication_changes_implicitly =
-			yb_replication_slot->detect_publication_changes_implicitly;
+			/*
+			 * TODO(#24025): two_phase is not supported in YSQL logical replication.
+			 * This must be updated once/if we start supporting them.
+			 */
+			s->data.two_phase = false;
+			s->data.two_phase_at = InvalidXLogRecPtr;
 
-		MyReplicationSlot = s;
+			s->data.yb_initial_record_commit_time_ht =
+				yb_replication_slot->record_id_commit_time_ht;
+
+			s->data.yb_allow_tables_without_primary_key =
+				yb_replication_slot->allow_tables_without_primary_key;
+
+			s->data.yb_detect_publication_changes_implicitly =
+				yb_replication_slot->detect_publication_changes_implicitly;
+
+			MyReplicationSlot = s;
+		}
+		PG_CATCH();
+		{
+			YbReleaseReplicationSlotLock();
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
 
 		/* Setup the per-table replica identity table. */
 		memset(&ctl, 0, sizeof(ctl));
