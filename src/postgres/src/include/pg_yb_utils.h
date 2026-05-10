@@ -1736,12 +1736,12 @@ extern const char *YbGetFederatedPartitionTserverUuid(const struct PlannerInfo *
 extern void YbInvalidatePlannerRelcache(struct PlannerInfo *root);
 
 /*
- * Internal advisory lock namespace for YugabyteDB CDC.
- *
- * db_oid defaults to 0 so that internal locks never collide with user advisory
- * locks (which always use MyDatabaseId, a real database OID).
+ * YB: db_oid namespace for internal advisory locks.  Default 0 cannot
+ * collide with user advisory locks (which always use MyDatabaseId).
  */
 extern int yb_internal_advisory_lock_db_oid;
+
+/* YB: classid for replication slot advisory locks. */
 #define ADVISORY_LOCK_CLASSID_REPL_SLOT	2
 
 extern YbcAdvisoryLockId GetYBAdvisoryLockId(LOCKTAG tag);

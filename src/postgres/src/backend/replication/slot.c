@@ -129,51 +129,93 @@ static void RestoreSlotFromDisk(const char *name);
 static void CreateSlotOnDisk(ReplicationSlot *slot);
 static void SaveSlotToPath(ReplicationSlot *slot, const char *path, int elevel);
 
-/*
- * YB: LOCKTAG for the currently held replication slot advisory lock.
- * Stored so that YbReleaseReplicationSlotLock() can release the same lock.
- */
-static LOCKTAG yb_slot_locktag;
+/* YB: LOCKTAG of the slot advisory lock held by this backend, or zero if none. */
+static LOCKTAG yb_slot_locktag = {0};
 
 /*
- * YB: Try to acquire an exclusive session-level advisory lock for the
- * given replication slot.  Returns true if acquired, false if the slot
- * is already in use by another session.
+ * YB: Build the advisory-lock tag used to guard the named replication slot.
  *
- * Uses the internal advisory lock namespace (yb_internal_advisory_lock_db_oid,
- * default 0) so that these locks can never collide with user-issued advisory
- * locks.
+ * objsubid = 2 picks the (int4, int4) advisory-lock key form, where the two
+ * int4s are the classid (ADVISORY_LOCK_CLASSID_REPL_SLOT) and the 32-bit
+ * hash of the slot name.
  */
-static bool
-YbTryAcquireReplicationSlotLock(const char *slot_name)
+static void
+YbBuildReplicationSlotLockTag(const char *slot_name, LOCKTAG *tag)
 {
 	uint32		name_hash;
 
 	name_hash = hash_bytes((const unsigned char *) slot_name,
 						   strlen(slot_name));
 
-	SET_LOCKTAG_ADVISORY(yb_slot_locktag,
+	SET_LOCKTAG_ADVISORY(*tag,
 						 yb_internal_advisory_lock_db_oid,
 						 ADVISORY_LOCK_CLASSID_REPL_SLOT,
 						 name_hash,
-						 2);
-
-	YbcStatus status =
-		YBCAcquireAdvisoryLock(GetYBAdvisoryLockId(yb_slot_locktag),
-							   YB_ADVISORY_LOCK_EXCLUSIVE,
-							   /* wait= */ false,
-							   /* session= */ true);
-	return HandleStatusIgnoreSkipLocking(status);
+						 /* objsubid= */ 2);
 }
 
 /*
- * YB: Release the advisory lock for the replication slot.
+ * YB: Try to acquire an exclusive session-level advisory lock for the
+ * named replication slot.  Returns false if it is already held.
+ *
+ * The locktag is built in a local first and only published to the
+ * static yb_slot_locktag on successful acquisition, so that the
+ * ReplicationSlotShmemExit() sentinel never sees a stale "lock held"
+ * value when the acquire failed.
  */
+static bool
+YbTryAcquireReplicationSlotLock(const char *slot_name)
+{
+	LOCKTAG		tag;
+	YbcStatus	status;
+
+	YbBuildReplicationSlotLockTag(slot_name, &tag);
+
+	status = YBCAcquireAdvisoryLock(GetYBAdvisoryLockId(tag),
+									YB_ADVISORY_LOCK_EXCLUSIVE,
+									/* wait= */ false,
+									/* session= */ true);
+	if (!HandleStatusIgnoreSkipLocking(status))
+		return false;
+
+	yb_slot_locktag = tag;
+	return true;
+}
+
+/* YB: Release the slot advisory lock and clear the sentinel. */
 static void
 YbReleaseReplicationSlotLock(void)
 {
 	HandleYBStatus(YBCReleaseAdvisoryLock(GetYBAdvisoryLockId(yb_slot_locktag),
 										  YB_ADVISORY_LOCK_EXCLUSIVE));
+	MemSet(&yb_slot_locktag, 0, sizeof(yb_slot_locktag));
+}
+
+/*
+ * YB: Release the advisory lock associated with the named replication slot,
+ * regardless of which session currently holds it.  Intended for use when the
+ * slot is being dropped, so the lock is cleaned up even if the holding
+ * session (e.g. the notifications poller bgworker) is no longer alive.
+ *
+ * A "lock not found" response from the lock table is tolerated: the slot may
+ * have had no associated lock to begin with.
+ */
+static void
+YbReleaseReplicationSlotLockByName(const char *slot_name)
+{
+	LOCKTAG		tag;
+	YbcStatus	status;
+
+	YbBuildReplicationSlotLockTag(slot_name, &tag);
+
+	status = YBCReleaseAdvisoryLock(GetYBAdvisoryLockId(tag),
+									YB_ADVISORY_LOCK_EXCLUSIVE);
+	if (status && YBCStatusPgsqlError(status) == ERRCODE_YB_TXN_LOCK_NOT_FOUND)
+	{
+		YBCFreeStatus(status);
+		return;
+	}
+	HandleYBStatus(status);
 }
 
 /*
@@ -247,6 +289,15 @@ ReplicationSlotShmemExit(int code, Datum arg)
 	/* Make sure active replication slots are released */
 	if (MyReplicationSlot != NULL)
 		ReplicationSlotRelease();
+
+	/*
+	 * YB: It can happen that there is a failure after acquiring the advisory
+	 * lock but before MyReplicationSlot is set.  In such cases, the function
+	 * ReplicationSlotRelease will not be called above.  So call
+	 * YbReleaseReplicationSlotLock to handle such cases.
+	 */
+	if (IsYugaByteEnabled() && yb_slot_locktag.locktag_type != 0)
+		YbReleaseReplicationSlotLock();
 
 	/* Also cleanup all the temporary slots. */
 	ReplicationSlotCleanup();
@@ -613,10 +664,12 @@ retry:
 		HASHCTL		ctl;
 
 		/*
-		 * Acquire an exclusive advisory lock for this slot to ensure only
-		 * one consumer (push or pull) can use it at a time across the
-		 * universe.  Uses an internal namespace (db_oid=0) that cannot
-		 * collide with user advisory locks.
+		 * Acquire an exclusive cluster-wide advisory lock so only one
+		 * consumer (push or pull) can use the slot at a time.  Uses the
+		 * internal namespace yb_internal_advisory_lock_db_oid (cannot
+		 * collide with user advisory locks).  Released by
+		 * ReplicationSlotRelease(), or by ReplicationSlotShmemExit() if
+		 * we error out before MyReplicationSlot is set.
 		 */
 		if (!YbTryAcquireReplicationSlotLock(name))
 			ereport(ERROR,
@@ -626,64 +679,48 @@ retry:
 					 errdetail("Ensure the slot is not active in another"
 							   " session and try again.")));
 
+		YBCGetReplicationSlot(name, &yb_replication_slot, /* if_exists */ false);
+
+		s = palloc(sizeof(ReplicationSlot));
+		namestrcpy(&s->data.name, yb_replication_slot->slot_name);
+		namestrcpy(&s->data.plugin, yb_replication_slot->output_plugin);
+		s->data.database = yb_replication_slot->database_oid;
+		s->data.persistency = RS_PERSISTENT;
+		strcpy(s->data.yb_stream_id, yb_replication_slot->stream_id);
+		s->active_pid = MyProcPid;
+
+		SpinLockInit(&s->mutex);
+		LWLockInitialize(&s->io_in_progress_lock,
+						 LWTRANCHE_REPLICATION_SLOT_IO);
+		ConditionVariableInit(&s->active_cv);
+
+		s->data.confirmed_flush = yb_replication_slot->confirmed_flush;
+		s->data.xmin = yb_replication_slot->xmin;
 		/*
-		 * Until MyReplicationSlot is set below, ReplicationSlotShmemExit()
-		 * will skip ReplicationSlotRelease() and the advisory lock would
-		 * leak for the lifetime of this backend.  Guard the initialization
-		 * with PG_TRY/PG_CATCH so any error before MyReplicationSlot = s
-		 * releases the lock explicitly.
+		 * Set catalog_xmin as xmin to make the PG Debezium connector work.
+		 * It is not used in our implementation.
 		 */
-		PG_TRY();
-		{
-			YBCGetReplicationSlot(name, &yb_replication_slot, /* if_exists */ false);
+		s->data.catalog_xmin = yb_replication_slot->xmin;
+		s->data.restart_lsn = yb_replication_slot->restart_lsn;
+		s->data.yb_last_pub_refresh_time = yb_replication_slot->last_pub_refresh_time;
 
-			s = palloc(sizeof(ReplicationSlot));
-			namestrcpy(&s->data.name, yb_replication_slot->slot_name);
-			namestrcpy(&s->data.plugin, yb_replication_slot->output_plugin);
-			s->data.database = yb_replication_slot->database_oid;
-			s->data.persistency = RS_PERSISTENT;
-			strcpy(s->data.yb_stream_id, yb_replication_slot->stream_id);
-			s->active_pid = MyProcPid;
+		/*
+		 * TODO(#24025): two_phase is not supported in YSQL logical replication.
+		 * This must be updated once/if we start supporting them.
+		 */
+		s->data.two_phase = false;
+		s->data.two_phase_at = InvalidXLogRecPtr;
 
-			SpinLockInit(&s->mutex);
-			LWLockInitialize(&s->io_in_progress_lock,
-							 LWTRANCHE_REPLICATION_SLOT_IO);
-			ConditionVariableInit(&s->active_cv);
+		s->data.yb_initial_record_commit_time_ht =
+			yb_replication_slot->record_id_commit_time_ht;
 
-			s->data.confirmed_flush = yb_replication_slot->confirmed_flush;
-			s->data.xmin = yb_replication_slot->xmin;
-			/*
-			 * Set catalog_xmin as xmin to make the PG Debezium connector work.
-			 * It is not used in our implementation.
-			 */
-			s->data.catalog_xmin = yb_replication_slot->xmin;
-			s->data.restart_lsn = yb_replication_slot->restart_lsn;
-			s->data.yb_last_pub_refresh_time = yb_replication_slot->last_pub_refresh_time;
+		s->data.yb_allow_tables_without_primary_key =
+			yb_replication_slot->allow_tables_without_primary_key;
 
-			/*
-			 * TODO(#24025): two_phase is not supported in YSQL logical replication.
-			 * This must be updated once/if we start supporting them.
-			 */
-			s->data.two_phase = false;
-			s->data.two_phase_at = InvalidXLogRecPtr;
+		s->data.yb_detect_publication_changes_implicitly =
+			yb_replication_slot->detect_publication_changes_implicitly;
 
-			s->data.yb_initial_record_commit_time_ht =
-				yb_replication_slot->record_id_commit_time_ht;
-
-			s->data.yb_allow_tables_without_primary_key =
-				yb_replication_slot->allow_tables_without_primary_key;
-
-			s->data.yb_detect_publication_changes_implicitly =
-				yb_replication_slot->detect_publication_changes_implicitly;
-
-			MyReplicationSlot = s;
-		}
-		PG_CATCH();
-		{
-			YbReleaseReplicationSlotLock();
-			PG_RE_THROW();
-		}
-		PG_END_TRY();
+		MyReplicationSlot = s;
 
 		/* Setup the per-table replica identity table. */
 		memset(&ctl, 0, sizeof(ctl));
@@ -981,6 +1018,14 @@ ReplicationSlotDrop(const char *name, bool nowait, bool yb_force, bool yb_if_exi
 		}
 
 		YBCDropReplicationSlot(name, yb_if_exists);
+
+		/*
+		 * YB: Release any advisory lock associated with this slot so the lock
+		 * does not linger after the slot is gone.  The lock may have been
+		 * acquired by a different session (e.g. the notifications poller
+		 * bgworker) that is no longer alive.
+		 */
+		YbReleaseReplicationSlotLockByName(name);
 
 		ReplicationSlot *slot_for_array = SearchNamedReplicationSlot(name, false);
 
