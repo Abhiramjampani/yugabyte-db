@@ -164,7 +164,7 @@ YbBuildReplicationSlotLockTag(const char *slot_name, LOCKTAG *tag)
  * value when the acquire failed.
  */
 static bool
-YbTryAcquireReplicationSlotLock(const char *slot_name)
+YbTryAcquireReplicationSlotLock(const char *slot_name, bool wait)
 {
 	LOCKTAG		tag;
 	YbcStatus	status;
@@ -173,7 +173,7 @@ YbTryAcquireReplicationSlotLock(const char *slot_name)
 
 	status = YBCAcquireAdvisoryLock(GetYBAdvisoryLockId(tag),
 									YB_ADVISORY_LOCK_EXCLUSIVE,
-									/* wait= */ false,
+									wait,
 									/* session= */ true);
 	if (!HandleStatusIgnoreSkipLocking(status))
 		return false;
@@ -189,33 +189,6 @@ YbReleaseReplicationSlotLock(void)
 	HandleYBStatus(YBCReleaseAdvisoryLock(GetYBAdvisoryLockId(yb_slot_locktag),
 										  YB_ADVISORY_LOCK_EXCLUSIVE));
 	MemSet(&yb_slot_locktag, 0, sizeof(yb_slot_locktag));
-}
-
-/*
- * YB: Release the advisory lock associated with the named replication slot,
- * regardless of which session currently holds it.  Intended for use when the
- * slot is being dropped, so the lock is cleaned up even if the holding
- * session (e.g. the notifications poller bgworker) is no longer alive.
- *
- * A "lock not found" response from the lock table is tolerated: the slot may
- * have had no associated lock to begin with.
- */
-static void
-YbReleaseReplicationSlotLockByName(const char *slot_name)
-{
-	LOCKTAG		tag;
-	YbcStatus	status;
-
-	YbBuildReplicationSlotLockTag(slot_name, &tag);
-
-	status = YBCReleaseAdvisoryLock(GetYBAdvisoryLockId(tag),
-									YB_ADVISORY_LOCK_EXCLUSIVE);
-	if (status && YBCStatusPgsqlError(status) == ERRCODE_YB_TXN_LOCK_NOT_FOUND)
-	{
-		YBCFreeStatus(status);
-		return;
-	}
-	HandleYBStatus(status);
 }
 
 /*
@@ -671,7 +644,7 @@ retry:
 		 * ReplicationSlotRelease(), or by ReplicationSlotShmemExit() if
 		 * we error out before MyReplicationSlot is set.
 		 */
-		if (!YbTryAcquireReplicationSlotLock(name))
+		if (!YbTryAcquireReplicationSlotLock(name, /* wait = */ !nowait))
 			ereport(ERROR,
 					(errcode(ERRCODE_OBJECT_IN_USE),
 					 errmsg("could not acquire replication slot \"%s\"",
@@ -993,7 +966,7 @@ restart:
  * Permanently drop replication slot identified by the passed in name.
  */
 void
-ReplicationSlotDrop(const char *name, bool nowait, bool yb_force, bool yb_if_exists)
+ReplicationSlotDrop(const char *name, bool nowait, bool yb_if_exists)
 {
 	Assert(MyReplicationSlot == NULL);
 
@@ -1004,28 +977,17 @@ ReplicationSlotDrop(const char *name, bool nowait, bool yb_force, bool yb_if_exi
 	 */
 	if (IsYugaByteEnabled())
 	{
-		if (!yb_force)
-		{
-			YbcReplicationSlotDescriptor *yb_replication_slot;
+		YbcReplicationSlotDescriptor *yb_replication_slot;
 
-			if (!YBCGetReplicationSlot(name, &yb_replication_slot, yb_if_exists))
-				return;
+		/* YB: With IF EXISTS, silently return if the slot is already gone. */
+		if (!YBCGetReplicationSlot(name, &yb_replication_slot, yb_if_exists))
+			return;
+		pfree(yb_replication_slot);
 
-			if (yb_replication_slot->active)
-				ereport(ERROR,
-						(errcode(ERRCODE_OBJECT_IN_USE),
-						 errmsg("replication slot \"%s\" is active", name)));
-		}
-
+		/* YB: Hold the advisory lock so no one else can use the slot while we drop it. */
+		ReplicationSlotAcquire(name, nowait);
 		YBCDropReplicationSlot(name, yb_if_exists);
-
-		/*
-		 * YB: Release any advisory lock associated with this slot so the lock
-		 * does not linger after the slot is gone.  The lock may have been
-		 * acquired by a different session (e.g. the notifications poller
-		 * bgworker) that is no longer alive.
-		 */
-		YbReleaseReplicationSlotLockByName(name);
+		ReplicationSlotRelease();
 
 		ReplicationSlot *slot_for_array = SearchNamedReplicationSlot(name, false);
 

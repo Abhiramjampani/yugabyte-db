@@ -1683,8 +1683,7 @@ ybCleanupListenState(void)
 	 */
 	if (!amPostmaster)
 		ReplicationSlotDrop(ybNotifsReplicationSlotName(),
-							 /* nowait = */ true,
-							 /* yb_force = */ true,
+							 /* nowait = */ false,
 							 /* yb_if_exists = */ true);
 }
 
@@ -2988,8 +2987,8 @@ ybCreateNotifsReplicationSlot(void)
 	 * If slot with the same name exists, drop it. This can occur if a previous
 	 * sole listener exited without dropping it (say, due to a crash).
 	 */
-	ReplicationSlotDrop(slotname, /* nowait = */ true,
-						 /* yb_force = */ true, /* yb_if_exists = */ true);
+	ReplicationSlotDrop(slotname, /* nowait = */ false,
+						 /* yb_if_exists = */ true);
 
 	YbReplicationSlotCreateForDB(slotname, /* two_phase = */ false,
 								  /* yb_plugin_name = */ "",
@@ -3134,7 +3133,7 @@ ybNotifsPollerInit(void)
 
 		CheckSlotRequirements();
 		Assert(!MyReplicationSlot);
-		ReplicationSlotAcquire(ybNotifsReplicationSlotName(), /* nowait = */ true);
+		ReplicationSlotAcquire(ybNotifsReplicationSlotName(), /* nowait = */ false);
 		publications = ybNotifsPublications();
 
 		YBCInitVirtualWal(publications);
